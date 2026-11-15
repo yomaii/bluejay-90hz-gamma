@@ -1,0 +1,230 @@
+--- a/display/panel-samsung-s6e3fc3_6a.c
++++ b/display/panel-samsung-s6e3fc3_6a.c
+@@ -48,6 +48,8 @@
+ static const u8 test_key_on_f1[] = { 0xF1, 0x5A, 0x5A };
+ static const u8 test_key_off_f1[] = { 0xF1, 0xA5, 0xA5 };
+ static const u8 FQ_update[] = { 0xF7, 0x07 };
++/* frequency update for the runtime switch (both ways); stock F7 07 doesn't apply a new rate */
++static const u8 freq_update_rt[] = { 0xF7, 0x0F };
+ 
+ static const struct exynos_dsi_cmd s6e3fc3_6a_off_cmds[] = {
+ 	EXYNOS_DSI_CMD(display_off, 0),
+@@ -153,8 +155,8 @@
+ 		setting[1], setting[2], setting[3]);
+ 
+ 	/* LP low/high mode */
+-	timing.rising_edge = ctx->te2.mode_data[1].timing.rising_edge;
+-	timing.falling_edge = ctx->te2.mode_data[1].timing.falling_edge;
++	timing.rising_edge = ctx->te2.mode_data[ctx->desc->num_modes].timing.rising_edge;
++	timing.falling_edge = ctx->te2.mode_data[ctx->desc->num_modes].timing.falling_edge;
+ 	s6e3fc3_6a_get_te2_setting(&timing, &lp_setting[1]);
+ 	dev_dbg(ctx->dev, "TE2 updated LP low/high: 0xcb 0x%x 0x%x 0x%x\n",
+ 		lp_setting[1], lp_setting[2], lp_setting[3]);
+@@ -225,6 +227,99 @@
+ 
+ }
+ 
++/* runtime 60<->90 switch. Stock init locks FQ CON (F2 @0x27 = 0x80), which makes the panel ignore
++ * reg 0x60. 90Hz: set 0x60, then unlock FQ CON (0x00) + update (verified live: TE 61 -> 90).
++ * 60Hz: 0x60 = 0x00, re-lock FQ CON 0x80, then F7 0F (F7 07 leaves the panel at 90; F7 0F: TE 90 -> 60).
++ */
++static void s6e3fc3_6a_change_frequency(struct exynos_panel *ctx,
++					unsigned int vrefresh)
++{
++	if (!ctx || (vrefresh != 60 && vrefresh != 90))
++		return;
++
++	EXYNOS_DCS_WRITE_TABLE(ctx, test_key_on_f0);
++	EXYNOS_DCS_WRITE_SEQ(ctx, 0x60, (vrefresh == 90) ? 0x10 : 0x00);
++	EXYNOS_DCS_WRITE_SEQ(ctx, 0xB0, 0x27, 0xF2); /* FQ CON */
++	EXYNOS_DCS_WRITE_SEQ(ctx, 0xF2, (vrefresh == 90) ? 0x00 : 0x80);
++	EXYNOS_DCS_WRITE_TABLE(ctx, freq_update_rt);
++	EXYNOS_DCS_WRITE_TABLE(ctx, test_key_off_f0);
++
++	dev_info(ctx->dev, "%s: change to %uhz\n", __func__, vrefresh);
++}
++
++/* 90Hz backlight compensation.
++ * This panel's 90Hz mode has no factory calibration: at the same DBV it is roughly twice as bright
++ * as 60Hz. Map the requested DBV to one that is ~15% brighter than 60Hz white; port_gamma then
++ * scales each channel back down. Measured with a camera, linear between points.
++ * Only the normal range is mapped; HBM levels and 0 pass through unchanged.
++ */
++struct s6e3fc3_6a_bl_map {
++	u16 in;
++	u16 out;
++};
++
++static const struct s6e3fc3_6a_bl_map s6e3fc3_6a_bl_map_90[] = {
++	{ 4, 4 },
++	{ 5, 4 },
++	{ 7, 6 },
++	{ 11, 10 },
++	{ 15, 15 },
++	{ 24, 22 },
++	{ 34, 27 },
++	{ 44, 32 },
++	{ 60, 38 },
++	{ 85, 48 },
++	{ 120, 68 },
++	{ 167, 94 },
++	{ 230, 133 },
++	{ 311, 178 },
++	{ 345, 194 },
++	{ 380, 207 },
++	{ 450, 231 },
++	{ 530, 260 },
++	{ 617, 296 },
++	{ 700, 327 },
++	{ 760, 356 },
++	{ 820, 398 },
++	{ 843, 505 },
++	{ 860, 524 },
++	{ 900, 561 },
++	{ 1026, 640 },
++	{ 1230, 763 },
++	{ 1640, 1026 },
++	{ 1800, 1126 },
++	{ 2047, 1273 },
++};
++
++/* last brightness the framework asked for (before mapping); written under ctx->mode_lock */
++static u16 s6e3fc3_6a_last_br;
++
++static u16 s6e3fc3_6a_br_for_mode(const struct exynos_panel_mode *pmode, u16 br)
++{
++	const struct s6e3fc3_6a_bl_map *m = s6e3fc3_6a_bl_map_90;
++	const int n = ARRAY_SIZE(s6e3fc3_6a_bl_map_90);
++	int i;
++
++	if (!pmode || drm_mode_vrefresh(&pmode->mode) != 90)
++		return br;
++	if (br < m[0].in || br > m[n - 1].in)
++		return br;
++
++	for (i = 1; i < n; i++) {
++		if (br <= m[i].in)
++			return m[i - 1].out +
++			       DIV_ROUND_CLOSEST((u32)(br - m[i - 1].in) * (m[i].out - m[i - 1].out),
++						 (u32)(m[i].in - m[i - 1].in));
++	}
++	return br;
++}
++
++static int s6e3fc3_6a_set_brightness(struct exynos_panel *ctx, u16 br)
++{
++	s6e3fc3_6a_last_br = br;
++	return exynos_panel_set_brightness(ctx, s6e3fc3_6a_br_for_mode(ctx->current_mode, br));
++}
++
+ static void s6e3fc3_6a_set_nolp_mode(struct exynos_panel *ctx,
+ 				  const struct exynos_panel_mode *pmode)
+ {
+@@ -236,6 +331,8 @@
+ 	EXYNOS_DCS_WRITE_TABLE(ctx, display_off);
+ 	/* backlight control and dimming */
+ 	s6e3fc3_6a_update_wrctrld(ctx);
++	if (drm_mode_vrefresh(&pmode->mode) == 90)
++		s6e3fc3_6a_change_frequency(ctx, 90);
+ 	usleep_range(delay_us, delay_us + 10);
+ 	EXYNOS_DCS_WRITE_TABLE(ctx, display_on);
+ 
+@@ -355,8 +452,11 @@
+ 
+ 	if (pmode->exynos_mode.is_lp_mode)
+ 		exynos_panel_set_lp_mode(ctx, pmode);
+-	else
++	else {
++		if (drm_mode_vrefresh(&pmode->mode) == 90)
++			s6e3fc3_6a_change_frequency(ctx, 90);
+ 		EXYNOS_DCS_WRITE_SEQ(ctx, 0x29); /* display on */
++	}
+ 
+ 	s6e3fc3_6a_update_te2(ctx);
+ 
+@@ -407,6 +507,28 @@
+ 	s6e3fc3_6a_update_wrctrld(exynos_panel);
+ }
+ 
++static void s6e3fc3_6a_mode_set(struct exynos_panel *ctx,
++				const struct exynos_panel_mode *pmode)
++{
++	const bool to_90 = drm_mode_vrefresh(&pmode->mode) == 90;
++	const u16 br = s6e3fc3_6a_br_for_mode(pmode, s6e3fc3_6a_last_br);
++
++	if (!ctx->enabled || pmode->exynos_mode.is_lp_mode)
++		return;
++
++	/* ctx->current_mode is still the old mode here, so map with the new one explicitly.
++	 * Keep the transition on the dim side: lower DBV before going to 90, raise it after
++	 * returning to 60.
++	 */
++	if (to_90 && s6e3fc3_6a_last_br)
++		exynos_panel_set_brightness(ctx, br);
++
++	s6e3fc3_6a_change_frequency(ctx, drm_mode_vrefresh(&pmode->mode));
++
++	if (!to_90 && s6e3fc3_6a_last_br)
++		exynos_panel_set_brightness(ctx, br);
++}
++
+ static bool s6e3fc3_6a_is_mode_seamless(const struct exynos_panel *ctx,
+ 					const struct exynos_panel_mode *pmode)
+ {
+@@ -519,6 +641,39 @@
+ 			.falling_edge = 0 + 66,
+ 		},
+ 	},
++	{
++		.mode = {
++			.name = "1080x2400x90",
++			.clock = 252747,
++			.hdisplay = 1080,
++			.hsync_start = 1080 + 32, // add hfp
++			.hsync_end = 1080 + 32 + 12, // add hsa
++			.htotal = 1080 + 32 + 12 + 26, // add hbp
++			.vdisplay = 2400,
++			.vsync_start = 2400 + 12, // add vfp
++			.vsync_end = 2400 + 12 + 4, // add vsa
++			.vtotal = 2400 + 12 + 4 + 26, // add vbp
++			.flags = 0,
++			.width_mm = 64,
++			.height_mm = 142,
++		},
++		.exynos_mode = {
++			.mode_flags = MIPI_DSI_CLOCK_NON_CONTINUOUS,
++			.vblank_usec = 120,
++			.bpc = 8,
++			.dsc = {
++				.enabled = true,
++				.dsc_count = 2,
++				.slice_count = 2,
++				.slice_height = 48,
++			},
++			.underrun_param = &underrun_param,
++		},
++		.te2_timing = {
++			.rising_edge = 0,
++			.falling_edge = 0 + 66,
++		},
++	},
+ };
+ 
+ static const struct exynos_panel_mode s6e3fc3_6a_lp_mode = {
+@@ -563,7 +718,7 @@
+ };
+ 
+ static const struct exynos_panel_funcs s6e3fc3_6a_exynos_funcs = {
+-	.set_brightness = exynos_panel_set_brightness,
++	.set_brightness = s6e3fc3_6a_set_brightness,
+ 	.set_lp_mode = exynos_panel_set_lp_mode,
+ 	.set_nolp_mode = s6e3fc3_6a_set_nolp_mode,
+ 	.set_binned_lp = exynos_panel_set_binned_lp,
+@@ -571,6 +726,7 @@
+ 	.set_dimming_on = s6e3fc3_6a_set_dimming_on,
+ 	.set_local_hbm_mode = s6e3fc3_6a_set_local_hbm_mode,
+ 	.is_mode_seamless = s6e3fc3_6a_is_mode_seamless,
++	.mode_set = s6e3fc3_6a_mode_set,
+ 	.panel_init = s6e3fc3_6a_panel_init,
+ 	.get_panel_rev = s6e3fc3_6a_get_panel_rev,
+ 	.get_te2_edges = exynos_panel_get_te2_edges,
