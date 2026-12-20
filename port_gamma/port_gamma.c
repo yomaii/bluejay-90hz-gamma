@@ -1,38 +1,49 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Per-brightness regamma correction for the Pixel 6a panel at 90Hz.
+ * Per-brightness regamma correction for the Pixel 6a panel at 90Hz, applied in the same atomic
+ * commit as the refresh rate switch.
  *
  * Uses the exynos-drm DQE debug interface (debugfs dri/0/crtc-0/dqe/regamma), backed by
  *   struct exynos_debug_info { bool force_en; bool verbose; bool dirty; };
  *   struct drm_color_lut force_lut[65];
- * While force_en is set, every commit uses force_lut instead of the system regamma table;
- * dirty makes the next frame reprogram the hardware.
+ * On a DQE update, force_en selects force_lut instead of the system regamma table; dirty makes it
+ * reprogram the hardware and is then cleared. The DQE is only updated by commits that have
+ * crtc_state->color_mgmt_changed set, and before the panel gets its 60/90Hz switch command, so
+ * polling the refresh rate leaves the panel green until some later color update.
  *
- * Screen on at 90Hz: load the table for the current backlight band and set force_en.
- * Otherwise: clear force_en and leave the system table in place.
+ * The crtc's helper vtable is replaced with a copy that wraps two callbacks:
+ *   atomic_check: set color_mgmt_changed when the table has to change. This also makes the driver
+ *                 refill the system table in the new state (while force_en is set it stores the
+ *                 force_lut pointer there, which would otherwise stick after going back to 60Hz).
+ *   atomic_begin: runs before the DQE update; loads the table for the new state's refresh rate and
+ *                 the current backlight, and sets or clears force_en.
  *
  * The layout is verified before anything is written (lut node names, 16-bit elements,
  * count 65, all three pointing at force_lut == force_en + 4, dirty == force_en + 2);
  * on mismatch the module only logs.
+ *
+ * parameters/enable: 0 hands back to the system table, from the next frame on.
+ * The module can't be unloaded: a commit may be inside the wrappers at any time.
  */
 #define pr_fmt(fmt) "port_gamma: " fmt
 
 #include <linux/backlight.h>
 #include <linux/debugfs.h>
-#include <linux/device.h>
-#include <linux/kernfs.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/slab.h>
 #include <linux/string.h>
-#include <linux/sysfs.h>
 #include <linux/workqueue.h>
-#include <drm/drm_mode.h>
+#include <drm/drm_atomic.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_debugfs.h>
+#include <drm/drm_device.h>
+#include <drm/drm_file.h>
+#include <drm/drm_modes.h>
+#include <drm/drm_modeset_helper_vtables.h>
 
 #include "port_gamma_tables.h"
 
 #define PANEL_COMPAT	"samsung,s6e3fc3_6a"
-#define POLL_MS		200
 #define RETRY_MS	1000
 #define RETRY_MAX	600
 /* gs101 regamma has 65 nodes; the tables carry 66 (last one duplicated). */
@@ -58,14 +69,13 @@ static bool *force_en, *dirty;
 static struct drm_color_lut *force_lut;
 static u16 *shadow[3];			/* what reading lut/<channel> in debugfs shows */
 static struct backlight_device *bd;
-static struct device *panel;
-static struct device_attribute *rr_attr;
-static char *rr_buf;
+static struct drm_crtc *crtc0;
+static const struct drm_crtc_helper_funcs *orig_funcs;
+static struct drm_crtc_helper_funcs pg_funcs;
 
+/* band loaded in force_lut, -1 = system table. Only written by commits, which are serialized per crtc */
 static int cur_band = -1;
-static bool on;
 static int tries;
-static bool attached;
 
 static void pg_work_fn(struct work_struct *w);
 static DECLARE_DELAYED_WORK(pg_work, pg_work_fn);
@@ -148,39 +158,42 @@ static int pg_attach_dqe(void)
 static int pg_attach_panel(void)
 {
 	struct device_node *np = NULL;
-	struct kernfs_node *kn;
 
 	while (!bd && (np = of_find_compatible_node(np, NULL, PANEL_COMPAT)))
 		bd = of_find_backlight_by_node(np);
 	if (!bd)
 		return -EAGAIN;
-	panel = bd->dev.parent;
-	if (!panel)
-		return -ENODEV;
-
-	kn = kernfs_find_and_get_ns(panel->kobj.sd, "refresh_rate", NULL);
-	if (!kn)
-		return -EAGAIN;
-	rr_attr = container_of((struct attribute *)kn->priv, struct device_attribute, attr);
-	kernfs_put(kn);
-	if (!rr_attr->show || strcmp(rr_attr->attr.name, "refresh_rate")) {
-		pr_err("refresh_rate attribute looks wrong\n");
-		rr_attr = NULL;
-		return -ENODEV;
-	}
 	return 0;
 }
 
-static int pg_read_rr(void)
+/* dri/0/name carries a drm_info_node, which leads to the drm_device; match crtc-0 by its debugfs dir */
+static int pg_attach_crtc(void)
 {
-	int v = 0;
-	const char *s = rr_buf;
+	static const char *const np[] = { "dri", "0", "name" };
+	struct drm_info_node *node = pg_private(np, ARRAY_SIZE(np));
+	struct drm_crtc *crtc;
 
-	if (rr_attr->show(panel, rr_attr, rr_buf) <= 0)
-		return -1;
-	while (*s >= '0' && *s <= '9')
-		v = v * 10 + (*s++ - '0');
-	return v;
+	if (!node)
+		return -EAGAIN;
+	if (!node->minor || !node->minor->dev || !node->dent ||
+	    node->dent->d_parent != node->minor->debugfs_root) {
+		pr_err("dri/0/name is not a drm_info_node\n");
+		return -ENODEV;
+	}
+	drm_for_each_crtc(crtc, node->minor->dev) {
+		if (crtc->debugfs_entry && !strcmp(crtc->debugfs_entry->d_name.name, "crtc-0")) {
+			crtc0 = crtc;
+			break;
+		}
+	}
+	if (!crtc0)
+		return -EAGAIN;
+	if (!crtc0->helper_private || !crtc0->helper_private->atomic_check ||
+	    !crtc0->helper_private->atomic_begin) {
+		pr_err("crtc-0 has no atomic_check/atomic_begin\n");
+		return -ENODEV;
+	}
+	return 0;
 }
 
 static void pg_load_band(int band)
@@ -198,79 +211,99 @@ static void pg_load_band(int band)
 	WRITE_ONCE(*dirty, true);
 }
 
+/* band this crtc state needs, -1 = system table */
+static int pg_want(const struct drm_crtc_state *state)
+{
+	int b = bd->props.brightness;
+	int band;
+
+	if (!READ_ONCE(enable) || drm_mode_vrefresh(&state->mode) != 90)
+		return -1;
+	for (band = 0; band < PG_BANDS - 1 && b > pg_edges[band]; band++)
+		;
+	return band;
+}
+
+static int pg_atomic_check(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	struct drm_crtc_state *new_state = drm_atomic_get_new_crtc_state(state, crtc);
+	const struct drm_crtc_state *old_state = drm_atomic_get_old_crtc_state(state, crtc);
+
+	/*
+	 * The driver skips commits during self refresh that update no planes; setting the flag would
+	 * force a frame out. Leave it to the next commit that has planes.
+	 */
+	if (new_state->enable && (!old_state->self_refresh_active || new_state->planes_changed) &&
+	    (pg_want(new_state) != READ_ONCE(cur_band) || READ_ONCE(*dirty) ||
+	     drm_mode_vrefresh(&new_state->mode) != drm_mode_vrefresh(&old_state->mode)))
+		new_state->color_mgmt_changed = true;
+
+	return orig_funcs->atomic_check(crtc, state);
+}
+
+static void pg_atomic_begin(struct drm_crtc *crtc, struct drm_atomic_state *state)
+{
+	struct drm_crtc_state *new_state = drm_atomic_get_new_crtc_state(state, crtc);
+	int want = pg_want(new_state);
+
+	if (want >= 0) {
+		if (want != cur_band) {
+			pg_load_band(want);
+			WRITE_ONCE(*force_en, true);
+			WRITE_ONCE(cur_band, want);
+		}
+	} else if (cur_band >= 0 && new_state->color_mgmt_changed) {
+		/* without the flag the state may still point at force_lut; wait for the next commit then */
+		WRITE_ONCE(*force_en, false);
+		WRITE_ONCE(*dirty, true);
+		WRITE_ONCE(cur_band, -1);
+	}
+	/* dirty also survives a commit the driver skipped */
+	if (cur_band >= 0 && READ_ONCE(*dirty))
+		new_state->color_mgmt_changed = true;
+
+	orig_funcs->atomic_begin(crtc, state);
+}
+
 static void pg_work_fn(struct work_struct *w)
 {
-	int b, rr, band;
+	int step = 1, ret = pg_attach_panel();
 
-	if (!attached) {
-		int ret = pg_attach_panel();
-		int step = 1;
-
-		if (!ret) {
-			step = 2;
-			ret = pg_attach_dqe();
-		}
-		if (ret && tries % 10 == 0)
-			pr_info("waiting: step %d ret %d (backlight %s, refresh_rate %s)\n",
-				step, ret, bd ? "found" : "-", rr_attr ? "found" : "-");
-		if (ret == -EAGAIN && ++tries < RETRY_MAX) {
-			schedule_delayed_work(&pg_work, msecs_to_jiffies(RETRY_MS));
-			return;
-		}
-		if (ret) {
-			pr_err("not attached (%d), giving up\n", ret);
-			return;
-		}
-		attached = true;
-		pr_info("attached: %d bands, backlight %d, refresh_rate %d\n",
-			PG_BANDS, bd->props.brightness, pg_read_rr());
+	if (!ret) {
+		step = 2;
+		ret = pg_attach_dqe();
+	}
+	if (!ret) {
+		step = 3;
+		ret = pg_attach_crtc();
+	}
+	if (ret == -EAGAIN && ++tries < RETRY_MAX) {
+		if (tries % 10 == 1)
+			pr_info("waiting: step %d\n", step);
+		schedule_delayed_work(&pg_work, msecs_to_jiffies(RETRY_MS));
+		return;
+	}
+	if (ret) {
+		pr_err("not attached (step %d, %d), giving up\n", step, ret);
+		return;
 	}
 
-	b = bd->props.brightness;
-	rr = pg_read_rr();
-
-	if (READ_ONCE(enable) && rr == 90 && b > 0) {
-		for (band = 0; band < PG_BANDS - 1 && b > pg_edges[band]; band++)
-			;
-		if (band != cur_band) {
-			pg_load_band(band);
-			cur_band = band;
-		}
-		if (!on) {
-			WRITE_ONCE(*force_en, true);
-			WRITE_ONCE(*dirty, true);
-			on = true;
-		}
-	} else {
-		if (on) {
-			WRITE_ONCE(*force_en, false);
-			on = false;
-		}
-		cur_band = -1;
-	}
-	schedule_delayed_work(&pg_work, msecs_to_jiffies(POLL_MS));
+	/* reprogram once on the first frame, in case an earlier table is still in place */
+	WRITE_ONCE(*dirty, true);
+	orig_funcs = crtc0->helper_private;
+	pg_funcs = *orig_funcs;
+	pg_funcs.atomic_check = pg_atomic_check;
+	pg_funcs.atomic_begin = pg_atomic_begin;
+	smp_store_release(&crtc0->helper_private, &pg_funcs);
+	pr_info("attached: %d bands, backlight %d\n", PG_BANDS, bd->props.brightness);
 }
 
 static int __init pg_init(void)
 {
-	rr_buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
-	if (!rr_buf)
-		return -ENOMEM;
 	schedule_delayed_work(&pg_work, msecs_to_jiffies(RETRY_MS));
 	return 0;
 }
 
-static void __exit pg_exit(void)
-{
-	cancel_delayed_work_sync(&pg_work);
-	if (on)
-		WRITE_ONCE(*force_en, false);
-	if (bd)
-		put_device(&bd->dev);
-	kfree(rr_buf);
-}
-
 module_init(pg_init);
-module_exit(pg_exit);
 MODULE_DESCRIPTION("Pixel 6a 90Hz regamma calibration");
 MODULE_LICENSE("GPL");

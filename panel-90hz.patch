@@ -1,15 +1,31 @@
 --- a/display/panel-samsung-s6e3fc3_6a.c
 +++ b/display/panel-samsung-s6e3fc3_6a.c
-@@ -48,6 +48,8 @@
+@@ -48,6 +48,24 @@
  static const u8 test_key_on_f1[] = { 0xF1, 0x5A, 0x5A };
  static const u8 test_key_off_f1[] = { 0xF1, 0xA5, 0xA5 };
  static const u8 FQ_update[] = { 0xF7, 0x07 };
 +/* frequency update for the runtime switch (both ways); stock F7 07 doesn't apply a new rate */
 +static const u8 freq_update_rt[] = { 0xF7, 0x0F };
++
++/*
++ * DBV dimming is held off from a 60/90Hz switch until the next brightness change: the two rates need
++ * different DBVs for the same luminance, and with dimming on the DBV would ramp there over many
++ * frames while the rate changes at once (visible dip). Written under ctx->mode_lock.
++ */
++static bool s6e3fc3_6a_dimming_hold;
++static unsigned long s6e3fc3_6a_switch_jiffies;
++
++/* Scale on the 90Hz DBV map, in percent. The map alone leaves 90Hz about 7% dimmer than 60Hz with
++ * port_gamma loaded (240fps video), which shows as a step on every switch.
++ */
++static int br90_percent = 107;
++module_param(br90_percent, int, 0644);
++static bool switch_hold_dimming = true;
++module_param(switch_hold_dimming, bool, 0644);
  
  static const struct exynos_dsi_cmd s6e3fc3_6a_off_cmds[] = {
  	EXYNOS_DSI_CMD(display_off, 0),
-@@ -153,8 +155,8 @@
+@@ -153,8 +171,8 @@
  		setting[1], setting[2], setting[3]);
  
  	/* LP low/high mode */
@@ -20,7 +36,16 @@
  	s6e3fc3_6a_get_te2_setting(&timing, &lp_setting[1]);
  	dev_dbg(ctx->dev, "TE2 updated LP low/high: 0xcb 0x%x 0x%x 0x%x\n",
  		lp_setting[1], lp_setting[2], lp_setting[3]);
-@@ -225,6 +227,99 @@
+@@ -212,7 +230,7 @@
+ 	if (ctx->hbm.local_hbm.enabled)
+ 		val |= S6E3FC3_6A_WRCTRLD_LOCAL_HBM_BIT;
+ 
+-	if (ctx->dimming_on)
++	if (ctx->dimming_on && !s6e3fc3_6a_dimming_hold)
+ 		val |= S6E3FC3_6A_WRCTRLD_DIMMING_BIT;
+ 
+ 	dev_dbg(ctx->dev,
+@@ -225,6 +243,107 @@
  
  }
  
@@ -95,6 +120,7 @@
 +{
 +	const struct s6e3fc3_6a_bl_map *m = s6e3fc3_6a_bl_map_90;
 +	const int n = ARRAY_SIZE(s6e3fc3_6a_bl_map_90);
++	u32 out;
 +	int i;
 +
 +	if (!pmode || drm_mode_vrefresh(&pmode->mode) != 90)
@@ -104,15 +130,22 @@
 +
 +	for (i = 1; i < n; i++) {
 +		if (br <= m[i].in)
-+			return m[i - 1].out +
-+			       DIV_ROUND_CLOSEST((u32)(br - m[i - 1].in) * (m[i].out - m[i - 1].out),
-+						 (u32)(m[i].in - m[i - 1].in));
++			break;
 +	}
-+	return br;
++	out = m[i - 1].out + DIV_ROUND_CLOSEST((u32)(br - m[i - 1].in) * (m[i].out - m[i - 1].out),
++					       (u32)(m[i].in - m[i - 1].in));
++	return DIV_ROUND_CLOSEST(out * clamp(READ_ONCE(br90_percent), 80, 130), 100);
 +}
 +
 +static int s6e3fc3_6a_set_brightness(struct exynos_panel *ctx, u16 br)
 +{
++	/* leave the switch a few frames to take effect before dimming comes back */
++	if (s6e3fc3_6a_dimming_hold && br != s6e3fc3_6a_last_br &&
++	    time_after(jiffies, s6e3fc3_6a_switch_jiffies + msecs_to_jiffies(50))) {
++		s6e3fc3_6a_dimming_hold = false;
++		if (ctx->current_mode && !ctx->current_mode->exynos_mode.is_lp_mode)
++			s6e3fc3_6a_update_wrctrld(ctx);
++	}
 +	s6e3fc3_6a_last_br = br;
 +	return exynos_panel_set_brightness(ctx, s6e3fc3_6a_br_for_mode(ctx->current_mode, br));
 +}
@@ -120,7 +153,7 @@
  static void s6e3fc3_6a_set_nolp_mode(struct exynos_panel *ctx,
  				  const struct exynos_panel_mode *pmode)
  {
-@@ -236,6 +331,8 @@
+@@ -236,6 +355,8 @@
  	EXYNOS_DCS_WRITE_TABLE(ctx, display_off);
  	/* backlight control and dimming */
  	s6e3fc3_6a_update_wrctrld(ctx);
@@ -129,7 +162,7 @@
  	usleep_range(delay_us, delay_us + 10);
  	EXYNOS_DCS_WRITE_TABLE(ctx, display_on);
  
-@@ -355,8 +452,11 @@
+@@ -355,8 +476,11 @@
  
  	if (pmode->exynos_mode.is_lp_mode)
  		exynos_panel_set_lp_mode(ctx, pmode);
@@ -142,36 +175,35 @@
  
  	s6e3fc3_6a_update_te2(ctx);
  
-@@ -407,6 +507,28 @@
+@@ -407,6 +531,27 @@
  	s6e3fc3_6a_update_wrctrld(exynos_panel);
  }
  
 +static void s6e3fc3_6a_mode_set(struct exynos_panel *ctx,
 +				const struct exynos_panel_mode *pmode)
 +{
-+	const bool to_90 = drm_mode_vrefresh(&pmode->mode) == 90;
++	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
 +	const u16 br = s6e3fc3_6a_br_for_mode(pmode, s6e3fc3_6a_last_br);
 +
 +	if (!ctx->enabled || pmode->exynos_mode.is_lp_mode)
 +		return;
 +
-+	/* ctx->current_mode is still the old mode here, so map with the new one explicitly.
-+	 * Keep the transition on the dim side: lower DBV before going to 90, raise it after
-+	 * returning to 60.
-+	 */
-+	if (to_90 && s6e3fc3_6a_last_br)
-+		exynos_panel_set_brightness(ctx, br);
++	s6e3fc3_6a_dimming_hold = READ_ONCE(switch_hold_dimming);
++	s6e3fc3_6a_switch_jiffies = jiffies;
 +
++	/* ctx->current_mode is still the old mode here, so br is mapped with the new one explicitly */
++	exynos_dsi_dcs_write_buffer_force_batch_begin(dsi);
++	s6e3fc3_6a_update_wrctrld(ctx);
++	if (s6e3fc3_6a_last_br)
++		exynos_panel_set_brightness(ctx, br);
 +	s6e3fc3_6a_change_frequency(ctx, drm_mode_vrefresh(&pmode->mode));
-+
-+	if (!to_90 && s6e3fc3_6a_last_br)
-+		exynos_panel_set_brightness(ctx, br);
++	exynos_dsi_dcs_write_buffer(dsi, NULL, 0, EXYNOS_DSI_MSG_FORCE_FLUSH);
 +}
 +
  static bool s6e3fc3_6a_is_mode_seamless(const struct exynos_panel *ctx,
  					const struct exynos_panel_mode *pmode)
  {
-@@ -519,6 +641,39 @@
+@@ -519,6 +664,39 @@
  			.falling_edge = 0 + 66,
  		},
  	},
@@ -211,7 +243,7 @@
  };
  
  static const struct exynos_panel_mode s6e3fc3_6a_lp_mode = {
-@@ -563,7 +718,7 @@
+@@ -563,7 +741,7 @@
  };
  
  static const struct exynos_panel_funcs s6e3fc3_6a_exynos_funcs = {
@@ -220,7 +252,7 @@
  	.set_lp_mode = exynos_panel_set_lp_mode,
  	.set_nolp_mode = s6e3fc3_6a_set_nolp_mode,
  	.set_binned_lp = exynos_panel_set_binned_lp,
-@@ -571,6 +726,7 @@
+@@ -571,6 +749,7 @@
  	.set_dimming_on = s6e3fc3_6a_set_dimming_on,
  	.set_local_hbm_mode = s6e3fc3_6a_set_local_hbm_mode,
  	.is_mode_seamless = s6e3fc3_6a_is_mode_seamless,
